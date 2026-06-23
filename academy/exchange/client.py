@@ -21,6 +21,7 @@ if sys.version_info >= (3, 11):  # pragma: >=3.11 cover
 else:  # pragma: <3.11 cover
     from typing_extensions import Self
 
+from academy.exception import ForbiddenError
 from academy.exception import MailboxTerminatedError
 from academy.exchange.transport import AgentRegistration
 from academy.exchange.transport import ExchangeTransportT
@@ -370,6 +371,25 @@ class AgentExchangeClient(
     def client_id(self) -> AgentId[AgentT]:
         """Agent ID of the client."""
         return self._agent_id
+
+    async def terminate(self, uid: EntityId) -> None:
+        """Terminate a mailbox in the exchange.
+
+        This is restricted to the agent's own mailbox. Agents cannot
+        terminate other agents' mailboxes directly; they should use
+        handle-based communication (e.g. ``Handle.shutdown()``) instead.
+
+        Args:
+            uid: Entity identifier of the mailbox to close.
+
+        Raises:
+            ForbiddenError: If the target mailbox is not the agent's own.
+        """
+        if uid != self._agent_id:
+            raise ForbiddenError(
+                f'Agent {self._agent_id} cannot terminate mailbox for {uid}.',
+            )
+        await super().terminate(uid)
 
     async def close(self) -> None:
         """Close the user client.

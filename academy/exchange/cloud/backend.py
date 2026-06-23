@@ -149,7 +149,8 @@ class MailboxBackend(Protocol):
             message: Message to put in mailbox.
 
         Raises:
-            ForbiddenError: If the client does not have the right permissions.
+            ForbiddenError: If the client does not have the right permissions,
+                or if the claimed source mailbox is not owned by the client.
             BadEntityIdError: The mailbox requested does not exist.
             MailboxTerminatedError: The mailbox is closed.
             MessageTooLargeError: The message is larger than the message
@@ -530,6 +531,14 @@ class PythonBackend:
         if not self._has_permissions(client, message.dest):
             raise ForbiddenError(
                 'Client does not have correct permissions.',
+            )
+
+        if message.is_request() and not self._has_mailbox_ownership(
+            client,
+            message.src,
+        ):
+            raise ForbiddenError(
+                'Client does not own claimed source mailbox.',
             )
 
         if sys.getsizeof(message.body) > self.message_size_limit:
@@ -1153,6 +1162,11 @@ class RedisBackend:
         if not await self._has_permissions(client, message.dest):
             raise ForbiddenError(
                 'Client does not have correct permissions.',
+            )
+
+        if not await self._has_mailbox_ownership(client, message.src):
+            raise ForbiddenError(
+                'Client does not own claimed source mailbox.',
             )
 
         status = await self._client.get(self._active_key(message.dest))
