@@ -35,6 +35,8 @@ from academy.exchange.transport import AgentRegistrationT
 from academy.exchange.transport import ExchangeTransportT
 from academy.handle import exchange_context
 from academy.identifier import EntityId
+from academy.permission import Permission
+from academy.permission import PermissionSet
 from academy.message import AcademyErrorResponse
 from academy.message import ActionRequest
 from academy.message import ActionResponse
@@ -107,6 +109,15 @@ class RuntimeConfig(BaseModel):
     default_serializer: SerializationStrategy | None = None
     allowed_deserializers: set[SerializationStrategy] | None = Field(
         default=None,
+    )
+    acl: dict[EntityId, PermissionSet] | None = Field(
+        default=None,
+        exclude=True,
+        description=(
+            'Per-sender permission map enforced by the runtime. '
+            'None disables all checks (current default). '
+            'Populated by the Manager at agent launch.'
+        ),
     )
 
 
@@ -376,8 +387,52 @@ class Runtime(Generic[AgentT], NoPickleMixin):
             if self.config.shutdown_on_loop_error:
                 self.signal_shutdown(expected=False)
 
+    def _check_acl(
+        self,
+        request: Message[Request],
+        body: Request,
+    ) -> AcademyErrorResponse | None:
+        """Return FORBIDDEN if request.src is not permitted, else None.
+
+        Only called when self.config.acl is not None.
+        """
+        assert self.config.acl is not None
+        pset = self.config.acl.get(request.src)
+        if pset is None:
+            return AcademyErrorResponse(error_code=ErrorCode.FORBIDDEN)
+
+        if isinstance(body, ActionRequest):
+            required = Permission.ACTION
+        elif isinstance(body, CancelRequest):
+            required = Permission.CANCEL
+        elif isinstance(body, PingRequest):
+            required = Permission.PING
+        elif isinstance(body, ShutdownRequest):
+            required = Permission.SHUTDOWN
+        else:
+            raise AssertionError('Unreachable.')
+
+        if required not in pset.flags:
+            return AcademyErrorResponse(error_code=ErrorCode.FORBIDDEN)
+
+        if (
+            isinstance(body, ActionRequest)
+            and pset.allowed_actions is not None
+            and body.action not in pset.allowed_actions
+        ):
+            return AcademyErrorResponse(error_code=ErrorCode.FORBIDDEN)
+
+        return None
+
     async def _request_handler(self, request: Message[Request]) -> None:
         body = request.get_body()
+
+        if self.config.acl is not None:
+            acl_error = self._check_acl(request, body)
+            if acl_error is not None:
+                await self._send_response(request.create_response(acl_error))
+                return
+
         if isinstance(body, ActionRequest):
             task = spawn_guarded_background_task(
                 self._execute_action(request),  # type: ignore[arg-type]

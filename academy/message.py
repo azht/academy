@@ -29,6 +29,7 @@ from pydantic import TypeAdapter
 from academy.exception import ActionCancelledError
 from academy.exception import ActionInvalidStateError
 from academy.exception import ExceptionSerializationError
+from academy.exception import ForbiddenError
 from academy.exception import IncompatibleNetworkProtocolError
 from academy.exception import MailboxTerminatedError
 from academy.exception import PingCancelledError
@@ -257,6 +258,7 @@ class ErrorCode(IntEnum):
     ACTION_CANCELLED = 3
     INVALID_CLIENT = 4
     INCOMPATIBLE_PROTOCOL = 5
+    FORBIDDEN = 6
 
 
 class AcademyErrorResponse(BaseModel):
@@ -297,6 +299,10 @@ class AcademyErrorResponse(BaseModel):
                 return TypeError(f'{self.mailbox_id} cannot fulfill requests.')
             case ErrorCode.INCOMPATIBLE_PROTOCOL:
                 return IncompatibleNetworkProtocolError(None, PROTOCOL_VERSION)
+            case ErrorCode.FORBIDDEN:
+                return ForbiddenError(
+                    'Request rejected by agent ACL.',
+                )
         raise AssertionError('Unreachable.')
 
 

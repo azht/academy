@@ -382,7 +382,7 @@ class PythonBackend:
             self._mailboxes[uid] = queue
             self._terminated.discard(uid)
             self._owners[uid] = client.client_id
-            if operator is not None:
+            if operator:
                 self._operators[uid] = operator
             self._locks[uid] = asyncio.Lock()
             if agent is not None and isinstance(uid, AgentId):
@@ -413,6 +413,7 @@ class PythonBackend:
             )
 
         self._terminated.add(uid)
+        self._operators.pop(uid, None)
         mailbox = self._mailboxes.get(uid, None)
         if mailbox is None:
             return
@@ -930,6 +931,9 @@ class RedisBackend:
                 'Client does not have correct permissions.',
             )
 
+        if await self._client.exists(self._active_key(uid)):
+            return
+
         await self._client.set(
             self._active_key(uid),
             MailboxStatus.ACTIVE.value,
@@ -946,7 +950,7 @@ class RedisBackend:
             f'{client.client_id}{_OWNER_SUFFIX}',
         )
 
-        if operator is not None:
+        if operator:
             await self._client.set(
                 self._operator_key(uid),
                 f'{operator}{_OWNER_SUFFIX}',

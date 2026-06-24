@@ -243,6 +243,7 @@ async def _create_mailbox_route(request: Request) -> Response:
             'academy.mailbox_id': mailbox_id,
             'academy.agent': agent,
             'academy.client_id': client.client_id,
+            'academy.operator': operator,
         },
     )
     return Response(status=StatusCode.OKAY.value)
