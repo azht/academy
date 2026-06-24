@@ -233,9 +233,10 @@ async def _create_mailbox_route(request: Request) -> Response:
     )
     agent_raw = data.get('agent', None)
     agent = agent_raw.split(',') if agent_raw is not None else None
+    operator: str | None = data.get('operator', None)
 
     client = get_client_info(request)
-    await manager.create_mailbox(client, mailbox_id, agent)
+    await manager.create_mailbox(client, mailbox_id, agent, operator)
     logger.info(
         f'Creating mailbox {mailbox_id} of type {agent}',
         extra={

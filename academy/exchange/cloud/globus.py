@@ -139,14 +139,15 @@ class AcademyGlobusClient(globus_sdk.BaseClient):
         self,
         agent_id: AgentId[AgentT],
         agent: type[AgentT],
+        operator: str | None = None,
     ) -> GlobusHTTPResponse:
-        return self.post(
-            self._mailbox_url,
-            data={
-                'mailbox': agent_id.model_dump_json(),
-                'agent': ','.join(agent._agent_mro()),
-            },
-        )
+        data: dict[str, str] = {
+            'mailbox': agent_id.model_dump_json(),
+            'agent': ','.join(agent._agent_mro()),
+        }
+        if operator is not None:
+            data['operator'] = operator
+        return self.post(self._mailbox_url, data=data)
 
     def register_client(
         self,
@@ -614,8 +615,9 @@ class GlobusExchangeTransport(ExchangeTransportMixin, NoPickleMixin):
         self,
         aid: AgentId[AgentT],
         agent: type[AgentT],
+        operator: str | None = None,
     ) -> None:
-        self.exchange_client.register_agent(aid, agent)
+        self.exchange_client.register_agent(aid, agent, operator)
 
     async def register_agent(
         self,
@@ -633,12 +635,15 @@ class GlobusExchangeTransport(ExchangeTransportMixin, NoPickleMixin):
             aid,
         )
 
-        # Create mailbox
+        # Create mailbox, passing the agent's own client_id as the operator
+        # so it can authenticate as the mailbox owner independently of the
+        # manager that created it.
         await loop.run_in_executor(
             self.executor,
             self._create_mailbox,
             aid,
             agent,
+            str(registration.client_id),
         )
 
         self.child_clients.append(registration.client_id)
@@ -723,6 +728,7 @@ class GlobusExchangeTransport(ExchangeTransportMixin, NoPickleMixin):
                     self._create_mailbox,
                     reg.agent_id,
                     agent_type,
+                    str(reg.client_id),
                 )
                 for reg, (_, agent_type) in zip(
                     regs,

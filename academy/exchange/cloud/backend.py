@@ -69,6 +69,7 @@ class MailboxBackend(Protocol):
         client: ClientInfo,
         uid: EntityId,
         agent: tuple[str, ...] | None = None,
+        operator: str | None = None,
     ) -> None:
         """Create a mailbox is not exists.
 
@@ -78,6 +79,10 @@ class MailboxBackend(Protocol):
             client: Client making the request.
             uid: Mailbox id to check.
             agent: The agent_mro for behavior discovery.
+            operator: Client identity of the entity that will operate this
+                mailbox (e.g. the agent's own Globus client ID), distinct from
+                the creator. When set, this identity is also accepted as a
+                valid owner in `_has_mailbox_ownership`.
 
         Raises:
             ForbiddenError: If the client does not have the right permissions.
@@ -265,6 +270,7 @@ class PythonBackend:
         message_size_limit_kb: int = 1024,
     ) -> None:
         self._owners: dict[EntityId, str | None] = {}
+        self._operators: dict[EntityId, str] = {}
         self._shares: dict[EntityId, set[str]] = {}
         self._mailboxes: dict[EntityId, AsyncQueue[Message[Any]]] = {}
         self._terminated: set[EntityId] = set()
@@ -306,6 +312,7 @@ class PythonBackend:
         return (
             entity not in self._owners
             or self._owners[entity] == client.client_id
+            or self._operators.get(entity) == client.client_id
         )
 
     async def check_mailbox(
@@ -343,6 +350,7 @@ class PythonBackend:
         client: ClientInfo,
         uid: EntityId,
         agent: tuple[str, ...] | None = None,
+        operator: str | None = None,
     ) -> None:
         """Create a mailbox is not exists.
 
@@ -352,6 +360,10 @@ class PythonBackend:
             client: Client making the request.
             uid: Mailbox id to check.
             agent: The agent_mro for behavior discovery.
+            operator: Client identity of the entity that will operate this
+                mailbox (e.g. the agent's own Globus client ID), distinct from
+                the creator. When set, this identity is also accepted as a
+                valid owner in `_has_mailbox_ownership`.
 
         Raises:
             ForbiddenError: If the client does not have the right permissions.
@@ -370,6 +382,8 @@ class PythonBackend:
             self._mailboxes[uid] = queue
             self._terminated.discard(uid)
             self._owners[uid] = client.client_id
+            if operator is not None:
+                self._operators[uid] = operator
             self._locks[uid] = asyncio.Lock()
             if agent is not None and isinstance(uid, AgentId):
                 self._agents[uid] = agent
@@ -784,6 +798,9 @@ class RedisBackend:
     def _heartbeat_key(self, uid: EntityId) -> str:
         return f'heartbeat:{uid.uid}'
 
+    def _operator_key(self, uid: EntityId) -> str:
+        return f'operator:{uid.uid}'
+
     def _completions_key(self, uid: EntityId) -> str:
         return f'completions:{uid.uid}'
 
@@ -814,12 +831,16 @@ class RedisBackend:
         client: ClientInfo,
         entity: EntityId,
     ) -> bool:
-        owner = await self._client.get(
-            self._owner_key(entity),
-        )
-        return (
+        owner = await self._client.get(self._owner_key(entity))
+        if (
             owner is None
             or owner.decode() == f'{client.client_id}{_OWNER_SUFFIX}'
+        ):
+            return True
+        operator = await self._client.get(self._operator_key(entity))
+        return (
+            operator is not None
+            and operator.decode() == f'{client.client_id}{_OWNER_SUFFIX}'
         )
 
     async def _update_expirations(
@@ -839,6 +860,10 @@ class RedisBackend:
         )
         await self._client.expire(
             self._heartbeat_key(entity),
+            self.gravestone_expiration_s,
+        )
+        await self._client.expire(
+            self._operator_key(entity),
             self.gravestone_expiration_s,
         )
         if isinstance(entity, AgentId):
@@ -882,6 +907,7 @@ class RedisBackend:
         client: ClientInfo,
         uid: EntityId,
         agent: tuple[str, ...] | None = None,
+        operator: str | None = None,
     ) -> None:
         """Create a mailbox is not exists.
 
@@ -891,6 +917,10 @@ class RedisBackend:
             client: Client making the request.
             uid: Mailbox id to check.
             agent: The agent_mro for behavior discovery.
+            operator: Client identity of the entity that will operate this
+                mailbox (e.g. the agent's own Globus client ID), distinct from
+                the creator. When set, this identity is also accepted as a
+                valid owner in `_has_mailbox_ownership`.
 
         Raises:
             ForbiddenError: If the client does not have the right permissions.
@@ -915,6 +945,13 @@ class RedisBackend:
             self._owner_key(uid),
             f'{client.client_id}{_OWNER_SUFFIX}',
         )
+
+        if operator is not None:
+            await self._client.set(
+                self._operator_key(uid),
+                f'{operator}{_OWNER_SUFFIX}',
+            )
+
         await self._update_expirations(uid)
 
     async def terminate(self, client: ClientInfo, uid: EntityId) -> None:
@@ -1164,7 +1201,10 @@ class RedisBackend:
                 'Client does not have correct permissions.',
             )
 
-        if not await self._has_mailbox_ownership(client, message.src):
+        if message.is_request() and not await self._has_mailbox_ownership(
+            client,
+            message.src,
+        ):
             raise ForbiddenError(
                 'Client does not own claimed source mailbox.',
             )
