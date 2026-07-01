@@ -17,14 +17,23 @@ import pytest
 from academy.agent import action
 from academy.agent import Agent
 from academy.exception import BadEntityIdError
+from academy.exception import ForbiddenError
 from academy.exception import MailboxTerminatedError
 from academy.exception import PingCancelledError
 from academy.exchange import HttpExchangeFactory
 from academy.exchange import LocalExchangeFactory
 from academy.exchange import LocalExchangeTransport
 from academy.exchange import UserExchangeClient
+from academy.handle import exchange_context
+from academy.handle import Handle
+from academy.identifier import EntityId
+from academy.identifier import UserId
 from academy.logging.configs.file import FileLogging
+from academy.manager import _run_agent_async
 from academy.manager import Manager
+from academy.permission import Permission
+from academy.permission import PermissionSet
+from academy.runtime import RuntimeConfig
 from testing.agents import EmptyAgent
 from testing.agents import IdentityAgent
 from testing.agents import SleepAgent
@@ -754,3 +763,477 @@ async def test_terminate_mailbox_on_launch_error(
 
     with pytest.raises(RuntimeError):
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_acl_permits_manager_ping(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Manager can ping an agent whose ACL permits the manager's id."""
+    async with Manager(exchange_client) as manager:
+        acl = {
+            manager.user_id: PermissionSet(
+                flags=Permission.PING | Permission.SHUTDOWN,
+            ),
+        }
+        handle = await manager.launch(
+            EmptyAgent,
+            config=RuntimeConfig(acl=acl),
+        )
+        await handle.ping()
+
+
+@pytest.mark.asyncio
+async def test_manager_acl_blocks_non_permitted_sender(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """A second exchange client not in the ACL receives ForbiddenError."""
+    async with Manager(exchange_client) as manager:
+        acl = {
+            manager.user_id: PermissionSet(
+                flags=Permission.PING | Permission.SHUTDOWN,
+            ),
+        }
+        handle = await manager.launch(
+            EmptyAgent,
+            config=RuntimeConfig(acl=acl),
+        )
+        # Create a second client on the same exchange — different UserId.
+        async with (
+            await exchange_client.factory().create_user_client() as stranger
+        ):
+            token = exchange_context.set(stranger)
+            try:
+                stranger_handle: Handle[EmptyAgent] = Handle(handle.agent_id)
+                with pytest.raises(ForbiddenError):
+                    await stranger_handle.ping()
+            finally:
+                exchange_context.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_manager_register_then_launch_with_peer_acl(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """The register-then-launch pattern lets callers build peer ACLs.
+
+    Agent IDs obtained from registration before any agent is running.
+    """
+    async with Manager(exchange_client) as manager:
+        regs = await manager.register_agents(
+            [(EmptyAgent, None), (EmptyAgent, None)],
+        )
+        reg_a, reg_b = regs
+
+        # Each agent trusts the manager (for shutdown) and its peer (for ping).
+        acl_a = {
+            manager.user_id: PermissionSet(flags=Permission.SHUTDOWN),
+            reg_b.agent_id: PermissionSet(flags=Permission.PING),
+        }
+        acl_b = {
+            manager.user_id: PermissionSet(flags=Permission.SHUTDOWN),
+            reg_a.agent_id: PermissionSet(flags=Permission.PING),
+        }
+
+        hdl_a = await manager.launch(
+            EmptyAgent,
+            registration=reg_a,
+            config=RuntimeConfig(acl=acl_a),
+        )
+        hdl_b = await manager.launch(
+            EmptyAgent,
+            registration=reg_b,
+            config=RuntimeConfig(acl=acl_b),
+        )
+
+        # Manager cannot ping either agent (not in ACL with PING flag).
+        with pytest.raises(ForbiddenError):
+            await hdl_a.ping()
+        with pytest.raises(ForbiddenError):
+            await hdl_b.ping()
+
+        # Manager CAN shut down both agents (SHUTDOWN flag present).
+        await manager.shutdown(hdl_a)
+        await manager.shutdown(hdl_b)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Manager-side ACL wiring tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_manager_launch_injects_self_into_acl(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Manager auto-injects its user_id with ALL flags into non-None ACLs."""
+    async with Manager(exchange_client) as manager:
+        # Create an ACL that does NOT include the manager — only a
+        # different user_id with PING.
+        acl: dict[EntityId, PermissionSet] = {
+            UserId.new('other-user'): PermissionSet(flags=Permission.PING),
+        }
+        assert (
+            manager.user_id not in acl
+        )  # prove original dict has no manager entry
+        handle = await manager.launch(
+            IdentityAgent,
+            config=RuntimeConfig(acl=acl),
+        )
+
+        # Manager should be able to ping (PING injected)
+        await handle.ping()
+
+        # Manager should be able to invoke an action (ACTION injected)
+        result = await handle.identity('hello')
+        assert result == 'hello'
+
+        # Manager should be able to shutdown (SHUTDOWN injected)
+        await handle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_manager_launch_no_inject_when_acl_none(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """No injection when ACL is None (fully open — no restrictions)."""
+    async with Manager(exchange_client) as manager:
+        # config=None => RuntimeConfig() => acl=None
+        handle = await manager.launch(IdentityAgent)
+
+        # With acl=None everything is permitted
+        await handle.ping()
+        result = await handle.identity('hello')
+        assert result == 'hello'
+
+        await handle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_manager_launch_no_overwrite_existing_self_entry(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Caller's entry for manager.user_id is preserved, not overwritten."""
+    async with Manager(exchange_client) as manager:
+        # Caller explicitly gives manager PING and SHUTDOWN (so we can
+        # clean up), but deliberately omits ACTION.  If the manager
+        # overwrote this with ALL, the action call would succeed.
+        acl = {
+            manager.user_id: PermissionSet(
+                flags=Permission.PING | Permission.SHUTDOWN,
+            ),
+        }
+        handle = await manager.launch(
+            IdentityAgent,
+            config=RuntimeConfig(acl=acl),
+        )
+
+        # PING should work (preserved from caller's entry)
+        await handle.ping()
+
+        # ACTION should be FORBIDDEN because the caller did not grant
+        # it and we must not have overwritten the entry with ALL.
+        with pytest.raises(ForbiddenError):
+            await handle.identity('hello')
+
+        # SHUTDOWN was in the caller's entry, so this works normally.
+        await handle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_manager_batch_injects_sibling_entries(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Batch launcher injects sibling agent_ids with PING|ACTION|CANCEL."""
+    captured_specs: list[Any] = []
+
+    original_run = _run_agent_async
+
+    async def _capture(spec: Any) -> None:
+        captured_specs.append(spec)
+        await original_run(spec)
+
+    async with Manager(exchange_client) as manager:
+        # Set up a non-None ACL on the first agent so sibling injection
+        # is triggered.
+        acl: dict[EntityId, PermissionSet] = {}
+        with mock.patch(
+            'academy.manager._run_agent_async',
+            side_effect=_capture,
+        ):
+            async with manager.launch_batch() as batch:
+                h1 = await batch.queue(
+                    IdentityAgent,
+                    config=RuntimeConfig(acl=acl),
+                )
+                h2 = await batch.queue(IdentityAgent)
+
+        # Both agents should have launched
+        assert len(captured_specs) == 2  # noqa: PLR2004
+
+        spec_a = captured_specs[0]
+        spec_b = captured_specs[1]
+
+        agent_id_a = spec_a.registration.agent_id  # noqa: F841
+        agent_id_b = spec_b.registration.agent_id
+
+        # Agent A's ACL should have agent B injected with PING|ACTION|CANCEL
+        assert spec_a.config.acl is not None
+        assert agent_id_b in spec_a.config.acl
+        sibling_a_entry = spec_a.config.acl[agent_id_b]
+        assert Permission.PING in sibling_a_entry.flags
+        assert Permission.ACTION in sibling_a_entry.flags
+        assert Permission.CANCEL in sibling_a_entry.flags
+        assert Permission.SHUTDOWN not in sibling_a_entry.flags
+
+        # Agent B had acl=None (no config), so no sibling or self-injection
+        # should have happened — launch() only injects when acl is non-None.
+        assert spec_b.config.acl is None
+
+        # Cleanup
+        await manager.shutdown(h1)
+        await manager.shutdown(h2)
+
+
+@pytest.mark.asyncio
+async def test_manager_batch_no_sibling_inject_when_acl_none(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """No sibling injection when agents have acl=None."""
+    captured_specs: list[Any] = []
+
+    original_run = _run_agent_async
+
+    async def _capture(spec: Any) -> None:
+        captured_specs.append(spec)
+        await original_run(spec)
+
+    async with Manager(exchange_client) as manager:
+        with mock.patch(
+            'academy.manager._run_agent_async',
+            side_effect=_capture,
+        ):
+            async with manager.launch_batch() as batch:
+                h1 = await batch.queue(IdentityAgent)  # config=None
+                h2 = await batch.queue(IdentityAgent)  # config=None
+
+        assert len(captured_specs) == 2  # noqa: PLR2004
+
+        # Neither agent had a non-None ACL at queue time, so no sibling
+        # injection should have happened.  config.acl is None (fully open).
+        spec_a = captured_specs[0]
+        spec_b = captured_specs[1]
+
+        # The manager's own launch() injection only fires when acl is
+        # non-None, so acl should remain None.
+        assert spec_a.config.acl is None
+        assert spec_b.config.acl is None
+
+        await manager.shutdown(h1)
+        await manager.shutdown(h2)
+
+
+@pytest.mark.asyncio
+async def test_manager_batch_no_overwrite_existing_sibling_entry(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Caller's existing sibling entry is preserved, not overwritten."""
+    captured_specs: list[Any] = []
+
+    original_run = _run_agent_async
+
+    async def _capture(spec: Any) -> None:
+        captured_specs.append(spec)
+        await original_run(spec)
+
+    async with Manager(exchange_client) as manager:
+        # Pre-register so we know agent_ids ahead of time.
+        regs = await manager.register_agents(
+            [(IdentityAgent, None), (IdentityAgent, None)],
+        )
+        _, reg_b = regs
+
+        # Agent A's ACL already has agent B with PING only — the batch
+        # sibling injection must preserve this and not add ACTION|CANCEL.
+        acl_a: dict[EntityId, PermissionSet] = {
+            reg_b.agent_id: PermissionSet(flags=Permission.PING),
+        }
+
+        # Mock register_agents on the exchange client so the batch
+        # returns our known registrations (same agent_ids).
+        with (
+            mock.patch(
+                'academy.manager._run_agent_async',
+                side_effect=_capture,
+            ),
+            mock.patch.object(
+                manager.exchange_client,
+                'register_agents',
+                return_value=regs,
+            ),
+        ):
+            async with manager.launch_batch() as batch:
+                h1 = await batch.queue(
+                    IdentityAgent,
+                    config=RuntimeConfig(acl=acl_a),
+                )
+                h2 = await batch.queue(IdentityAgent)
+
+        assert len(captured_specs) == 2  # noqa: PLR2004
+
+        spec_a = captured_specs[0]
+        assert spec_a.config.acl is not None
+
+        # Agent B's entry should still have only PING (not overwritten
+        # with PING|ACTION|CANCEL by the sibling injection logic).
+        assert reg_b.agent_id in spec_a.config.acl
+        entry = spec_a.config.acl[reg_b.agent_id]
+        assert entry.flags == Permission.PING
+
+        await manager.shutdown(h1)
+        await manager.shutdown(h2)
+
+
+@pytest.mark.asyncio
+async def test_manager_acl_cancel_permitted(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """With CANCEL flag present, task cancellation exercises the full path.
+
+    CancelRequest path end-to-end: handle.action() sends CancelRequest, the
+    runtime's _check_acl approves it, and the agent cancels the action.
+    """
+    async with Manager(exchange_client) as manager:
+        acl = {
+            manager.user_id: PermissionSet(
+                flags=Permission.PING
+                | Permission.ACTION
+                | Permission.CANCEL
+                | Permission.SHUTDOWN,
+            ),
+        }
+        handle = await manager.launch(
+            SleepAgent,
+            args=(TEST_SLEEP_INTERVAL,),
+            config=RuntimeConfig(acl=acl),
+        )
+
+        # Start a long sleep action in the background.
+        fut = asyncio.ensure_future(handle.sleep(TEST_WAIT_TIMEOUT))
+
+        # Give the action time to start executing inside the agent.
+        await asyncio.sleep(5 * TEST_SLEEP_INTERVAL)
+
+        # Cancel the asyncio task — handle.action()'s except-CancelledError
+        # block sends CancelRequest to the agent; CANCEL flag permits it.
+        fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await fut
+
+        # Agent is still alive and responsive after the cancel.
+        await handle.ping()
+
+
+@pytest.mark.asyncio
+async def test_manager_batch_injects_both_siblings_when_both_acl_set(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """When both agents have non-None ACLs, each gets the other injected.
+
+    The single-direction case (only A has an ACL) is covered by
+    test_manager_batch_injects_sibling_entries.  This test exercises the
+    symmetric path: A→B and B→A both happen when both ACLs are non-None.
+    """
+    captured_specs: list[Any] = []
+
+    original_run = _run_agent_async
+
+    async def _capture(spec: Any) -> None:
+        captured_specs.append(spec)
+        await original_run(spec)
+
+    async with Manager(exchange_client) as manager:
+        # Both agents have non-None (empty) ACLs so sibling injection fires
+        # in both directions.
+        acl_a: dict[EntityId, PermissionSet] = {}
+        acl_b: dict[EntityId, PermissionSet] = {}
+        with mock.patch(
+            'academy.manager._run_agent_async',
+            side_effect=_capture,
+        ):
+            async with manager.launch_batch() as batch:
+                h1 = await batch.queue(
+                    IdentityAgent,
+                    config=RuntimeConfig(acl=acl_a),
+                )
+                h2 = await batch.queue(
+                    IdentityAgent,
+                    config=RuntimeConfig(acl=acl_b),
+                )
+
+        assert len(captured_specs) == 2  # noqa: PLR2004
+
+        spec_a = captured_specs[0]
+        spec_b = captured_specs[1]
+        agent_id_a = spec_a.registration.agent_id
+        agent_id_b = spec_b.registration.agent_id
+
+        # A's ACL must contain B with PING|ACTION|CANCEL.
+        assert spec_a.config.acl is not None
+        assert agent_id_b in spec_a.config.acl
+        entry_a = spec_a.config.acl[agent_id_b]
+        assert Permission.PING in entry_a.flags
+        assert Permission.ACTION in entry_a.flags
+        assert Permission.CANCEL in entry_a.flags
+        assert Permission.SHUTDOWN not in entry_a.flags
+
+        # B's ACL must contain A with PING|ACTION|CANCEL.
+        assert spec_b.config.acl is not None
+        assert agent_id_a in spec_b.config.acl
+        entry_b = spec_b.config.acl[agent_id_a]
+        assert Permission.PING in entry_b.flags
+        assert Permission.ACTION in entry_b.flags
+        assert Permission.CANCEL in entry_b.flags
+        assert Permission.SHUTDOWN not in entry_b.flags
+
+        await manager.shutdown(h1)
+        await manager.shutdown(h2)
+
+
+@pytest.mark.asyncio
+async def test_manager_acl_thread_pool_executor(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """ACL flows correctly through the thread-pool (non-event-loop) path."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        async with Manager(exchange_client, executors=pool) as manager:
+            acl = {
+                manager.user_id: PermissionSet(
+                    flags=Permission.PING
+                    | Permission.ACTION
+                    | Permission.SHUTDOWN,
+                ),
+            }
+            handle = await manager.launch(
+                IdentityAgent,
+                config=RuntimeConfig(acl=acl),
+            )
+
+            # Manager can ping and call actions (permitted).
+            await handle.ping()
+            result = await handle.identity('hello')
+            assert result == 'hello'
+
+            # A stranger (no ACL entry) is blocked.
+            async with (
+                await exchange_client.factory().create_user_client()
+            ) as stranger:
+                token = exchange_context.set(stranger)
+                try:
+                    stranger_handle: Handle[IdentityAgent] = Handle(
+                        handle.agent_id,
+                    )
+                    with pytest.raises(ForbiddenError):
+                        await stranger_handle.ping()
+                finally:
+                    exchange_context.reset(token)

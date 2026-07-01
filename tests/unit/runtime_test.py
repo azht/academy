@@ -17,6 +17,7 @@ from academy.debug import set_academy_debug
 from academy.exception import ActionCancelledError
 from academy.exception import ActionInvalidStateError
 from academy.exception import DeserializationMethodProhibitedError
+from academy.exception import ForbiddenError
 from academy.exchange import ExchangeClient
 from academy.exchange import LocalExchangeTransport
 from academy.exchange import UserExchangeClient
@@ -27,15 +28,19 @@ from academy.handle import Handle
 from academy.handle import ProxyHandle
 from academy.identifier import AgentId
 from academy.identifier import EntityId
+from academy.message import AcademyErrorResponse
 from academy.message import ActionRequest
 from academy.message import ActionResponse
 from academy.message import CancelRequest
+from academy.message import ErrorCode
 from academy.message import ErrorResponse
 from academy.message import Message
 from academy.message import PingRequest
 from academy.message import ShutdownRequest
 from academy.message import SuccessResponse
 from academy.message import UserErrorResponse
+from academy.permission import Permission
+from academy.permission import PermissionSet
 from academy.runtime import Runtime
 from academy.runtime import RuntimeConfig
 from academy.serialize import allowed_deserializers
@@ -910,3 +915,486 @@ async def test_runtime_uses_exception_serialization(
 
         assert isinstance(body, UserErrorResponse)
         assert body.serialization == SerializationStrategy.JSON
+
+
+# ACL enforcement tests (Phase 3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_blocks_unknown_sender(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """A sender not present in the ACL receives FORBIDDEN.
+
+    Regardless of request type.
+    """
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    # ACL is non-None but contains no entry for exchange_client.client_id.
+    acl: dict[EntityId, PermissionSet] = {}
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=PingRequest(),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_permits_listed_sender(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """A sender present in the ACL with the correct flag.
+
+    Receives a normal response.
+    """
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(flags=Permission.PING),
+    }
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=PingRequest(),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, SuccessResponse)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_blocks_wrong_flag(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Sender in ACL but without the required flag is rejected."""
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    # Grant PING only; sending an ACTION should be rejected.
+    acl = {
+        exchange_client.client_id: PermissionSet(flags=Permission.PING),
+    }
+    async with Runtime(
+        CounterAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=ActionRequest(
+                action='count',
+                serialization=SerializationStrategy.PICKLE,
+            ),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_action_blocked_by_allowed_actions(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Sender has ACTION flag.
+
+    The specific method is not in allowed_actions.
+    """
+    registration = await exchange_client.register_agent(CounterAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(
+            flags=Permission.ACTION,
+            allowed_actions=frozenset({'add'}),
+        ),
+    }
+    async with Runtime(
+        CounterAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=ActionRequest(
+                action='count',  # not in allowed_actions
+                serialization=SerializationStrategy.PICKLE,
+            ),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_action_permitted_by_allowed_actions(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Sender with ACTION flag and matching allowed_actions entry.
+
+    Gets a normal response.
+    """
+    registration = await exchange_client.register_agent(CounterAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(
+            flags=Permission.ACTION,
+            allowed_actions=frozenset({'count'}),
+        ),
+    }
+    async with Runtime(
+        CounterAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=ActionRequest(
+                action='count',
+                serialization=SerializationStrategy.PICKLE,
+            ),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, ActionResponse)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_none_permits_all(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """acl=None (the default) bypasses all checks.
+
+    Existing behavior is preserved.
+    """
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=None),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=PingRequest(),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, SuccessResponse)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_cancel_request_enforced(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """CANCEL flag is required to send a CancelRequest; absence → FORBIDDEN."""
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(flags=Permission.PING),
+    }
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=CancelRequest(target_tag=uuid.uuid4()),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_shutdown_request_enforced(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """SHUTDOWN flag is required to send a ShutdownRequest.
+
+    Absence → FORBIDDEN.
+    """
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(flags=Permission.PING),
+    }
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=ShutdownRequest(),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_zero_flag_blocks_all(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Permission(0) in flags effectively denies every request type."""
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(flags=Permission(0)),
+    }
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=PingRequest(),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_allowed_actions_none_permits_any_action(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """allowed_actions=None means all action names are permitted."""
+    registration = await exchange_client.register_agent(CounterAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(
+            flags=Permission.ACTION,
+            allowed_actions=None,
+        ),
+    }
+    async with Runtime(
+        CounterAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=ActionRequest(
+                action='count',
+                serialization=SerializationStrategy.PICKLE,
+            ),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, ActionResponse)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_agent_id_key(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """ACL dict keyed by AgentId works without error.
+
+    Dict lookup handles the EntityId union correctly.  A UserId sender
+    that is not that AgentId key should be rejected.
+    """
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    # Key the ACL by an AgentId rather than a UserId.
+    agent_key: AgentId[EmptyAgent] = AgentId.new()
+    acl: dict[EntityId, PermissionSet] = {
+        agent_key: PermissionSet(flags=Permission.PING),
+    }
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        # Sender is exchange_client.client_id (UserId),
+        # not agent_key → FORBIDDEN.
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=PingRequest(),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_multi_element_allowed_actions(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """Multi-element allowed_actions.
+
+    Permitted member succeeds, non-member is rejected.
+    """
+    registration = await exchange_client.register_agent(CounterAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    acl = {
+        exchange_client.client_id: PermissionSet(
+            flags=Permission.ACTION,
+            allowed_actions=frozenset({'add', 'count'}),
+        ),
+    }
+    async with Runtime(
+        CounterAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        # 'count' is in the set → permitted
+        permitted_msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=ActionRequest(
+                action='count',
+                serialization=SerializationStrategy.PICKLE,
+            ),
+        )
+        await exchange_client.send(permitted_msg)
+        permitted_response = await anext(listener)
+        assert isinstance(permitted_response.get_body(), ActionResponse)
+
+        # 'reset' is not in the set → FORBIDDEN
+        denied_msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=ActionRequest(
+                action='reset',
+                serialization=SerializationStrategy.PICKLE,
+            ),
+        )
+        await exchange_client.send(denied_msg)
+        denied_response = await anext(listener)
+        denied_body = denied_response.get_body()
+
+    assert isinstance(denied_body, AcademyErrorResponse)
+    assert denied_body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(denied_body.get_exception(), ForbiddenError)
+
+
+@pytest.mark.asyncio
+async def test_runtime_acl_ping_blocked_when_only_action_flag(
+    exchange_client: UserExchangeClient[LocalExchangeTransport],
+) -> None:
+    """ACTION-only flag denies PingRequest.
+
+    Flag isolation is enforced in both directions.
+    """
+    registration = await exchange_client.register_agent(EmptyAgent)
+    await exchange_client._stop_listener_task()
+    listener = exchange_client._transport.listen(TEST_SLEEP_INTERVAL)
+
+    # Grant ACTION only; sending a PING should be rejected.
+    acl = {
+        exchange_client.client_id: PermissionSet(flags=Permission.ACTION),
+    }
+    async with Runtime(
+        EmptyAgent(),
+        exchange_factory=exchange_client.factory(),
+        registration=registration,
+        config=RuntimeConfig(acl=acl),
+    ) as runtime:
+        msg = Message.create(
+            src=exchange_client.client_id,
+            dest=runtime.agent_id,
+            body=PingRequest(),
+        )
+        await exchange_client.send(msg)
+        response = await anext(listener)
+        body = response.get_body()
+
+    assert isinstance(body, AcademyErrorResponse)
+    assert body.error_code == ErrorCode.FORBIDDEN
+    assert isinstance(body.get_exception(), ForbiddenError)
